@@ -1,0 +1,19 @@
+{
+  "surface": "dashboard",
+  "title": "沪深 A 股 ETF 预期现差",
+  "queries": {
+    "etf": {
+      "rows": [],
+      "source": {
+        "label": "本地 ETF 试算快照",
+        "metricDefinitions": [
+          {
+            "label": "试算现差（元）",
+            "definition": "（跟踪指数最新点位 ÷ 昨收 × 昨日单位净值 − 东财 f441）× 最小申赎单位。IOPV 独立时间与口径未核实。"
+          }
+        ]
+      }
+    }
+  },
+  "buildStatus": "complete"
+}

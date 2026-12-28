@@ -1,0 +1,36 @@
+__pycache__/
+*.py[cod]
+.DS_Store
+*.tmp
+
+# 本地输入、交易所归档、行情证据和计算结果
+/archive/
+/evidence/
+/outputs/
+*.xlsx
+*.xls
+*.csv
+*.sqlite*
+*.db
+*.jsonl
+*.log
+
+# 本地配置与凭证
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+.venv/
+venv/
+.idea/
+.vscode/
+.pytest_cache/
+
+# 看板快照和构建产物含实际行情
+/board/src/data.json
+/board/dist/
+/board/.openai/
+node_modules/
