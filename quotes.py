@@ -1,4 +1,4 @@
-"""ETF 预期现差。公开源 f441 只能试算，不产生正式排名。"""
+"""ETF 预期现差。公开源只能试算，不产生正式排名。"""
 
 from collections import Counter, defaultdict
 from contextlib import closing
@@ -235,13 +235,17 @@ class Engine:
                 if (
                     not isinstance(q.name, str)
                     or not q.name
-                    or canonical(q.name) not in (canonical(d["指数名称"]), canonical(d["样本表名称"]))
+                    or canonical(q.name)
+                    not in (canonical(d["指数名称"]), canonical(d["样本表名称"]))
                 ):
                     return q, "名称待核验"
                 number(q.price)
                 number(q.prev)
             else:
-                if not isinstance(q.name, str) or "ETF" not in q.name.upper():
+                if q.provider == "sina":
+                    if not q.symbol.endswith("_iopv"):
+                        return q, "非估值字段"
+                elif not isinstance(q.name, str) or "ETF" not in q.name.upper():
                     return q, "非ETF名称"
                 number(q.iopv)
         except ValueError:
@@ -261,6 +265,9 @@ class Engine:
         # 同一来源的昨收与最新点位成对使用；同秒优先东财。
         return max(options, key=lambda x: (not x[1], x[0] is not None, x[0].at if x[0] else now))
 
+    def etf(self, key, now):
+        return self.inspect(key, "em", now)
+
     def snapshot(self, now):
         now = now.astimezone(TZ)
         state = period(now)
@@ -271,7 +278,7 @@ class Engine:
         result = []
         for key, p in self.products.items():
             code = p["跟踪指数代码"]
-            e, err = self.inspect(key, "em", now)
+            e, err = self.etf(key, now)
             i, ier = idx[code]
             r = p["清单"]
             reasons = []
@@ -288,7 +295,9 @@ class Engine:
                 reasons.append("时差过大")
             rate = cash = None
             if not reasons:
-                rate, cash = calculate(i.price, i.prev, r["昨日单位净值"], e.iopv, r["最小申赎单位"])
+                rate, cash = calculate(
+                    i.price, i.prev, r["昨日单位净值"], e.iopv, r["最小申赎单位"]
+                )
             result.append(
                 dict(
                     ETF代码=key,
@@ -309,6 +318,8 @@ class Engine:
                     指数接收时间=i.received.isoformat() if i else None,
                     ETF行情时间=e.at.isoformat() if e else None,
                     ETF接收时间=e.received.isoformat() if e else None,
+                    估值源=e.provider if e else None,
+                    估值标识=e.symbol if e else None,
                     IOPV候选值=e.iopv if e else None,
                     IOPV独立时间=None,
                     时差秒=skew,

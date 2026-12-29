@@ -4,6 +4,7 @@ import argparse
 from collections import Counter
 import json
 import math
+from pathlib import Path
 from queue import Queue, Empty
 from threading import Event, Thread
 import time
@@ -173,7 +174,9 @@ def replay(engine):
     count = len(engine.indices)
     no_code = sum(int(r["影响ETF数"]) for r in details if not r["em候选"] and not r["qq候选"])
     covered = sum(int(r["影响ETF数"]) for r in details if r["曾通过行情核对"] == "是")
-    attempted = sum((k, "em") in engine.cache or (k, "em") in engine.issues for k in engine.products)
+    attempted = sum(
+        (k, "em") in engine.cache or (k, "em") in engine.issues for k in engine.products
+    )
     attempted_idx = sum(
         any((k, p) in engine.cache or (k, p) in engine.issues for p in ("em", "qq"))
         for k in engine.indices
@@ -268,12 +271,56 @@ if __name__ == "__main__":
     parser.add_argument("mode", choices=("replay", "live"))
     parser.add_argument("day")
     parser.add_argument("--staged", action="store_true", help="显式读取预采表，仅试算")
-    parser.add_argument("--rounds", type=int, default=5)
+    duration = parser.add_mutually_exclusive_group()
+    duration.add_argument("--rounds", type=int, default=5)
+    duration.add_argument("--watch", action="store_true", help="双源持续运行至当日收盘")
+    parser.add_argument(
+        "--source",
+        choices=("public", "em"),
+        default="public",
+        help="live 默认新浪和腾讯，em 为旧版东财试算",
+    )
+    parser.add_argument("--close", type=Path, help="live 可选，当日同源昨收核对缓存")
+    parser.add_argument(
+        "--priority", action="store_true", help="优先有批量指数及合格清单的 ETF，其余轮询"
+    )
+    parser.add_argument(
+        "--keep-awake", action="store_true", help="macOS 当日采集期间临时防止空闲休眠"
+    )
+    parser.add_argument("--delayed", action="store_true", help="补采腾讯中证并匹配同期估值")
     args = parser.parse_args()
-    if args.mode == "live" and (args.day != datetime.now(TZ).date().isoformat() or args.rounds <= 0):
+    if args.delayed and not (
+        args.priority and args.close and args.mode == "live" and args.source == "public"
+    ):
+        parser.error("--delayed 需要双源 live --priority --close")
+    if args.keep_awake and not args.watch:
+        parser.error("--keep-awake 仅与 --watch 配合使用")
+    if args.priority and (args.mode != "live" or args.source != "public"):
+        parser.error("--priority 仅用于双源 live")
+    if args.mode == "live" and (
+        args.day != datetime.now(TZ).date().isoformat() or args.rounds <= 0
+    ):
         parser.error("仅允许当日且轮数为正")
-    e = Engine(args.day, args.staged)
+    if args.watch and (
+        args.mode != "live" or args.source != "public" or period(datetime.now(TZ)) == "收盘"
+    ):
+        parser.error("--watch 仅支持收盘前的双源 live")
+    if args.close and (args.mode != "live" or args.source != "public"):
+        parser.error("仅双源盘中模式支持昨收核对缓存")
     if args.mode == "replay":
-        replay(e)
+        replay(Engine(args.day, args.staged))
+    elif args.source == "em":
+        live(Engine(args.day, args.staged), args.rounds)
     else:
-        live(e, args.rounds)
+        from live_trial import TrialEngine, run
+
+        cache = json.loads(args.close.read_text()) if args.close else None
+        engine = TrialEngine(args.day, args.staged, cache)
+        if args.priority:
+            engine.prioritize()
+        if args.delayed:
+            engine.enable_delayed()
+        from session_health import awake
+
+        with awake(args.keep_awake):
+            run(engine, None if args.watch else args.rounds)

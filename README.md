@@ -4,7 +4,7 @@
 
 预期现差（元/最小申赎单位）=（指数最新点位 ÷ 指数昨收 × 昨日基金份额净值 − IOPV）× 当日最小申赎单位。
 
-**当前为试算版本。** 三秒计算周期已经实现。公开行情的全量覆盖、授权条件和 IOPV 独立时标仍待核实。计算结果不能直接作为结算差额或收益使用。
+**当前为试算版本。** 已接入新浪和腾讯的双源盘中试算，按三秒周期计算，页面标出两路行情延迟。公开行情的全量覆盖、授权条件和 IOPV 独立时标仍待核实。计算结果不能直接作为结算差额或收益使用。
 
 ## 环境与数据
 
@@ -27,6 +27,7 @@ python3 -m unittest test_quotes.CashTest
 |---|---|
 | inputs.py、universe.py、constituents.py、venues.py | 名单、指数关系及范围核验 |
 | pcf.py、pcf_fetch.py、pcf_stage.py、pcf_schedule.py | 清单抓取、预采、校验与调度 |
-| market_feed.py、quotes.py、market.py | 行情适配、时效校验、计算及回放 |
+| market.py、quotes.py、market_feed.py | 启动、公式、原有东财试算和回放 |
+| live_feed.py、live_trial.py、live_review.py | 新浪和腾讯分批采集、盘中试算与逐轮离线复核 |
 | dashboard.py、board/src/content/dashboard | 本地服务与页面 |
 | verify_clock.py、test_*.py | 调度验证与回归测试 |

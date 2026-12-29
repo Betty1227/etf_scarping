@@ -15,3 +15,10 @@
 .etf-up{color:light-dark(#bf3541,#ff9090)}
 .etf-down{color:light-dark(#007453,#6acfa7)}
 .etf-board td{white-space:nowrap}
+.etf-health{display:flex;align-items:center;flex-wrap:wrap;gap:8px 24px;color:var(--secondary);font-size:13px;margin-top:14px}
+.etf-health strong,.etf-health b{font-weight:600;color:var(--text)}
+.etf-health b.etf-warn{color:light-dark(#855008,#f3ca87)}
+.etf-tiers{margin:6px 0 18px}
+.etf-tiers b{margin-left:6px;font-variant-numeric:tabular-nums}
+.etf-tiers button[aria-pressed=true]{background:light-dark(#006762,#85e1d4);color:light-dark(white,#102726);border-color:transparent}
+.etf-tiers small{color:var(--secondary)}

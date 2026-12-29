@@ -1,174 +1,324 @@
-"""盘中替代源探测：同刻抓 新浪 _iopv / 腾讯 f78 / etfirst iopv，记录时间戳、时差与一致性。
-
-用途：验证（1）各源盘中是否按秒刷新；（2）三路 IOPV 是否同值；（3）能否在不依赖东财的情况下凑出 3 秒一轮。
-只写 outputs 下的探测文件，不改正式榜单。
-
-用法：
-    python3 iopv_probe.py --codes 510300,510050,159915 --rounds 30 --interval 3
-    python3 iopv_probe.py --day 2026-12-28 --limit 20 --rounds 30
-"""
+"""独立、限轮数的 ETF 与指数行情诊断。不会更新实时榜单。"""
 
 import argparse
-import csv
 import json
-import sys
+import re
 import time
-import urllib.request
-from datetime import datetime, timedelta, timezone
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from pathlib import Path
+import requests
+from market_feed import QQ, fetch
+from quotes import Engine, TZ, OUT, canonical, number, period
+from universe import export, quote_ids
 
-TZ = timezone(timedelta(hours=8))
 SINA = "https://hq.sinajs.cn/list="
-QQ = "https://qt.gtimg.cn/q="
-SINA_REF = "https://finance.sina.com.cn/"
-QQ_REF = "https://gu.qq.com/"
-ETFIRST_SESSION = "~/.cli_anything/etfapp/session.json"
 
 
-def _sym(code, market=None):
-    """code 形如 510300（纯代码）或 510300.SH。"""
-    if "." in code:
-        c, m = code.split(".")
-        return ("sh" if m == "SH" else "sz") + c
-    if market:
-        return ("sh" if market == "SH" else "sz") + code
-    return ("sh" if code.startswith(("5", "6")) else "sz") + code
+def normalize(code):
+    m = re.fullmatch(r"(\d{6})(?:\.(SH|SZ))?", code.strip().upper())
+    if not m:
+        raise ValueError(code)
+    c, market = m.groups()
+    venue = "SH" if c.startswith(("5", "6")) else "SZ"
+    if market and market != venue:
+        raise ValueError(code)
+    return c + "." + venue
 
 
-def _get(url, ref):
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Referer": ref})
-    return urllib.request.urlopen(req, timeout=10).read().decode("gb18030", "ignore")
+def symbol(k, src, index):
+    if src == "em":
+        return quote_ids(k)[0]
+    c, m = k.upper().split(".")
+    if m == "CSI" and not c.startswith("000"):
+        return ""
+    if m == "CNI" and not c.startswith(("97", "98")):
+        return ""
+    return (
+        ("sh" if m in ("SH", "CSI") else "sz") + c + ("_iopv" if src == "sina" and not index else "")
+    )
 
 
-def fetch_sina(codes):
-    """返回 {pure_code: (date, time, iopv)}。"""
-    out = {}
-    q = ",".join(_sym(c) + "_iopv" for c in codes)
-    body = _get(SINA + q, SINA_REF)
-    for line in body.strip().split("\n"):
-        if "_iopv=" not in line:
+def parse(src, raw, index):
+    if src == "em":
+        for r in raw:
+            yield str(r["f13"]) + "." + r["f12"], r["f14"], r["f2"], r["f18"], datetime.fromtimestamp(
+                int(r["f124"]), TZ
+            ).strftime("%Y%m%d%H%M%S"), str(r["f297"])
+        return
+    for sym, line in re.findall(r'(?:hq_str_|v_)(\w+)="([^"]*)"', raw):
+        if not line:
             continue
-        k = line.split("=")[0].replace("var hq_str_", "").replace("_iopv", "")
-        parts = line.split('"')[1].split(",")
-        if len(parts) >= 3 and parts[0].strip():
-            out[k[2:]] = (parts[0], parts[1], parts[2])
-    return out
+        if src == "qq":
+            f = line.split("~")
+            if len(f) < (32 if index else 79) or f[2] != sym[2:]:
+                continue
+            if not index and "ETF" not in f[1].upper():
+                continue
+            yield sym, f[1], f[3] if index else f[78], f[4] if index else "", f[30], ""
+        else:
+            f = line.split(",")
+            if len(f) < (32 if index else 3):
+                continue
+            d, t = f[30:32] if index else f[:2]
+            yield sym, f[0] if index else "", f[3] if index else f[2], f[2] if index else "", (
+                d + t
+            ).replace("-", "").replace(":", ""), ""
 
 
-def fetch_qq(codes):
-    """返回 {pure_code: {last, prev, time, f78, f81}}。"""
-    out = {}
-    q = ",".join(_sym(c) for c in codes)
-    body = _get(QQ + q, QQ_REF)
-    for line in body.strip().split("\n"):
-        if "=" not in line or "~" not in line:
-            continue
-        f = line.split("~")
-        if len(f) < 82:
-            continue
-        out[f[2]] = {"last": f[3], "prev": f[4], "time": f[30], "f78": f[78], "f81": f[81]}
-    return out
-
-
-def fetch_etfirst(codes):
-    """尽力而为：调用 etfirst 的 HTTP 接口，失败返回空 dict。"""
+def check(r, stamp, info):
+    sym, name, v, prev, ts, day = r
     try:
-        import etfirst_review as er  # noqa: F401
-    except Exception:
-        return {}
-    out = {}
-    try:
-        headers = er._load_session()
-    except Exception:
-        return out
-    for c in codes:
+        dt = datetime.strptime(ts, "%Y%m%d%H%M%S").replace(tzinfo=TZ)
+        if len(ts) != 14 or dt.date() != stamp.date() or (day and ts[:8] != day):
+            return "错日或时间异常"
+        if dt > stamp:
+            return "未来时间"
+        number(v)
+        if info:
+            number(prev)
+            if not name or canonical(name) not in [
+                canonical(info[k]) for k in ("指数名称", "样本表名称")
+            ]:
+                return "名称待核验"
+    except (ValueError, TypeError):
+        return "字段无效"
+    return "候选通过"
+
+
+def request(s, src, ids, index):
+    if src == "em":
+        e = fetch(s, src, ids)
+        return e.get("http"), e["values"], e.get("error", "")
+    ref = "https://finance.sina.com.cn/" if src == "sina" else "https://gu.qq.com/"
+    r = s.get(
+        (SINA if src == "sina" else QQ) + ",".join(ids), headers={"Referer": ref}, timeout=(3, 6)
+    )
+    return (
+        r.status_code,
+        r.content.decode("gb18030", "replace"),
+        "" if r.ok else "HTTP" + str(r.status_code),
+    )
+
+
+def collect(src, items, index, args, folder):
+    lookup = {k: symbol(k, src, index) for k in items}
+    keys = [k for k in items if lookup[k]]
+    if len(set(lookup.values()) - {""}) != len(keys):
+        raise ValueError("重复标识")
+    results = []
+    size = 150 if index else 180
+    failures = 0
+    start = time.monotonic()
+    with requests.Session() as session, (folder / (src + ".jsonl")).open("x") as log:
+        for n in range(args.rounds):
+            if n:
+                time.sleep(max(0, start + n * args.interval - time.monotonic()))
+            for j in range(0, len(keys), size):
+                if j:
+                    time.sleep(0.5)
+                group = keys[j : j + size]
+                ids = [lookup[k] for k in group]
+                sent = datetime.now(TZ)
+                tic = time.monotonic()
+                try:
+                    status, raw, error = request(session, src, ids, index)
+                except requests.RequestException as exc:
+                    status, raw, error = None, None, type(exc).__name__
+                recv = datetime.now(TZ)
+                ms = round((time.monotonic() - tic) * 1000, 1)
+                print(
+                    json.dumps(
+                        dict(
+                            round=n,
+                            ids=ids,
+                            started=sent.isoformat(),
+                            received=recv.isoformat(),
+                            ms=ms,
+                            http=status,
+                            error=error,
+                            raw=raw,
+                        ),
+                        ensure_ascii=False,
+                    ),
+                    file=log,
+                    flush=True,
+                )
+                found = {}
+                if raw and not error:
+                    try:
+                        for row in parse(src, raw, index):
+                            if row[0] in ids:
+                                found[row[0]] = None if row[0] in found else row
+                    except (KeyError, TypeError, ValueError, OverflowError, OSError):
+                        error = "响应异常"
+                for k in group:
+                    sym = lookup[k]
+                    r = found.get(sym)
+                    why = error or (
+                        check(r, recv, items[k] if index else None)
+                        if r
+                        else ("重复" if sym in found else "未返回")
+                    )
+                    _, name, v, prev, ts, _ = r or ("",) * 6
+                    age = ""
+                    if why == "候选通过":
+                        age = round(
+                            (
+                                recv - datetime.strptime(ts, "%Y%m%d%H%M%S").replace(tzinfo=TZ)
+                            ).total_seconds(),
+                            3,
+                        )
+                    results.append(
+                        dict(
+                            轮=n,
+                            代码=k,
+                            源=src,
+                            标识=sym,
+                            名称=name,
+                            数值=v,
+                            昨收=prev,
+                            行情时间=ts,
+                            发送=sent.isoformat(),
+                            接收=recv.isoformat(),
+                            耗时毫秒=ms,
+                            行情年龄秒=age,
+                            时段=period(recv),
+                            状态=why,
+                        )
+                    )
+                failures = failures + 1 if error else 0
+                if status in (401, 403, 429) or failures >= 3:
+                    return results
+                if failures:
+                    time.sleep(2**failures)
+    return results
+
+
+def review(keys, folder):
+    import etfirst_review as er
+
+    with (folder / "etfirst.jsonl").open("x") as f:
         try:
-            row = er.fetch_realtime(headers, c)
-            if row:
-                out[c] = {
-                    "iopv": str(row.get("iopv", "")),
-                    "time": str(row.get("time", "")),
-                    "tradingDay": str(row.get("tradingDay", "")),
-                }
-        except Exception:
-            pass
-    return out
+            headers = er._load_session()
+        except (SystemExit, Exception):
+            print(json.dumps({"error": "session unavailable"}), file=f)
+            return
+        for k in keys:
+            e = dict(code=k, sent=datetime.now(TZ).isoformat())
+            try:
+                e["data"] = er.to_meta(er.fetch_realtime(headers, k[:6], attempts=1))
+            except Exception as exc:
+                e["error"] = type(exc).__name__
+            e["received"] = datetime.now(TZ).isoformat()
+            print(json.dumps(e, default=str), file=f, flush=True)
+            if "error" in e:
+                break
+
+
+def report(items, index, sources, rows, args, folder):
+    export(folder / "探测明细.csv", list(rows[0]), rows)
+    stats = []
+    mapping = []
+    by = {(r["轮"], r["代码"], r["源"]): r for r in rows}
+    for n in range(args.rounds):
+        good = Counter()
+        for k, item in items.items():
+            row = dict(
+                轮=n,
+                代码=k,
+                名称=item.get("指数名称" if index else "ETF名称", ""),
+                关联ETF数=int(item["纳入数"]) if index else 1,
+            )
+            valid = {}
+            for src in sources:
+                r = by.get((n, k, src), {})
+                sym = symbol(k, src, index)
+                row[src + "代码"] = sym
+                row[src + "状态"] = r.get("状态", "已停采" if sym else "无候选")
+                if r.get("状态") == "候选通过":
+                    good[src] += 1
+                    valid[src] = r
+            row["有候选通过"] = int(bool(valid))
+            row["双源时差秒"] = row["新浪腾讯差值"] = ""
+            if "sina" in valid and "qq" in valid:
+                a, b = valid["sina"], valid["qq"]
+                row["双源时差秒"] = abs(
+                    (
+                        datetime.strptime(a["行情时间"], "%Y%m%d%H%M%S")
+                        - datetime.strptime(b["行情时间"], "%Y%m%d%H%M%S")
+                    ).total_seconds()
+                )
+                row["新浪腾讯差值"] = str(number(a["数值"]) - number(b["数值"]))
+                good["双源"] += 1
+                good["同值"] += int(number(a["数值"]) == number(b["数值"]))
+            if valid:
+                good["任一源"] += 1
+                good["关联ETF"] += row["关联ETF数"]
+            mapping.append(row)
+        for src in sources:
+            part = [r for r in rows if r["轮"] == n and r["源"] == src]
+            if part:
+                good[src + "轮耗时秒"] = round(
+                    (
+                        datetime.fromisoformat(part[-1]["接收"])
+                        - datetime.fromisoformat(part[0]["发送"])
+                    ).total_seconds(),
+                    3,
+                )
+        stats.append(dict(轮=n, 总数=len(items), **good))
+    export(folder / "覆盖.csv", list(mapping[0]), mapping)
+    gaps = [r for r in mapping if not r["有候选通过"]]
+    export(folder / "缺口.csv", list(mapping[0]), gaps)
+    summary = json.dumps(stats, ensure_ascii=False, indent=2)
+    (folder / "汇总.json").write_text(summary)
+    print(folder, summary)
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--codes", help="逗号分隔代码（510300,159915 或 510300.SH）")
-    ap.add_argument("--day", help="从 outputs/<day>/预采回放/peak.json 取代码")
-    ap.add_argument("--limit", type=int, default=0)
-    ap.add_argument("--rounds", type=int, default=20)
-    ap.add_argument("--interval", type=float, default=3.0)
-    ap.add_argument("--out", help="输出目录，默认 outputs/<today>/替代源探测")
-    args = ap.parse_args(argv)
-
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--day", help="预采名单日期，默认当天")
+    p.add_argument("--codes")
+    p.add_argument("--index", action="store_true")
+    p.add_argument("--limit", type=int, default=0)
+    p.add_argument("--rounds", type=int, default=1)
+    p.add_argument("--interval", type=float, default=3)
+    p.add_argument("--etfirst", type=int, default=0, help="单独抽样，最多 5 只")
+    p.add_argument("--out", type=Path)
+    args = p.parse_args(argv)
+    if (
+        not 1 <= args.rounds <= 100
+        or not 3 <= args.interval <= 3600
+        or not 0 <= args.etfirst <= 5
+        or args.limit < 0
+    ):
+        p.error("参数超出范围")
+    if args.index and (args.codes or args.etfirst):
+        p.error("指数模式不接受 ETF 参数")
+    now = datetime.now(TZ)
     if args.codes:
-        codes = [c.strip() for c in args.codes.split(",") if c.strip()]
-    elif args.day:
-        p = f"outputs/{args.day}/预采回放/peak.json"
-        rows = json.load(open(p, encoding="utf-8-sig"))["明细"]
-        codes = [r["ETF代码"] for r in rows if r.get("试算现差元") is not None]
-        if args.limit:
-            codes = codes[: args.limit]
+        items = {normalize(k): {} for k in args.codes.split(",")}
     else:
-        ap.error("需要 --codes 或 --day")
-
-    outdir = args.out or f"outputs/{datetime.now(TZ):%Y-%m-%d}/替代源探测"
-    import os
-    os.makedirs(outdir, exist_ok=True)
-    recs = []
-    t_start = time.time()
-    for rnd in range(args.rounds):
-        recv = datetime.now(TZ).isoformat(timespec="milliseconds")
-        sina = fetch_sina(codes)
-        qq = fetch_qq(codes)
-        et = fetch_etfirst(codes) if rnd == 0 else {}
-        for c in codes:
-            s = sina.get(c, ("", "", ""))
-            q = qq.get(c) or {}
-            e = et.get(c, {})
-            recs.append({
-                "round": rnd, "recv": recv, "code": c,
-                "sina_date": s[0], "sina_time": s[1], "sina_iopv": s[2],
-                "qq_time": q.get("time", ""), "qq_f78": q.get("f78", ""),
-                "qq_f81": q.get("f81", ""), "qq_last": q.get("last", ""),
-                "etfirst_iopv": e.get("iopv", ""), "etfirst_time": e.get("time", ""),
-            })
-        if rnd + 1 < args.rounds:
-            # 固定节拍
-            spent = time.time() - t_start - (rnd * args.interval)
-            wait = args.interval - spent
-            if wait > 0:
-                time.sleep(wait)
-
-    # 逐步汇总
-    unlike = {}
-    same = 0
-    for r in recs:
-        if r["sina_iopv"] and r["qq_f78"]:
-            if r["sina_iopv"] == r["qq_f78"]:
-                same += 1
-            else:
-                key = (r["sina_iopv"], r["qq_f78"])
-                unlike[key] = unlike.get(key, 0) + 1
-    distinct_sina = len({r["sina_time"] for r in recs if r["sina_time"]})
-    distinct_qq = len({r["qq_time"] for r in recs if r["qq_time"]})
-    csv_path = os.path.join(outdir, "探测明细.csv")
-    with open(csv_path, "w", newline="", encoding="utf-8-sig") as f:
-        w = csv.DictWriter(f, fieldnames=list(recs[0].keys()))
-        w.writeheader(); w.writerows(recs)
-    summary = {
-        "采样": {"轮数": args.rounds, "间隔秒": args.interval, "代码数": len(codes),
-                 "开始": recs[0]["recv"], "结束": recs[-1]["recv"]},
-        "新浪_时间戳种类": distinct_sina, "腾讯_时间戳种类": distinct_qq,
-        "新浪=腾讯样本": same, "新浪≠腾讯": sum(unlike.values()), "不一致对": list(unlike.items())[:5],
-    }
-    with open(os.path.join(outdir, "汇总.json"), "w", encoding="utf-8") as f:
-        json.dump(summary, f, ensure_ascii=False, indent=2)
-    print(json.dumps(summary, ensure_ascii=False, indent=2))
-    print("明细 ->", csv_path)
+        e = Engine(args.day or now.date().isoformat(), True)
+        items = (
+            dict(sorted(e.indices.items(), key=lambda x: -int(x[1]["纳入数"])))
+            if args.index
+            else e.products
+        )
+    if args.limit:
+        items = dict(list(items.items())[: args.limit])
+    folder = (args.out or OUT / now.date().isoformat() / "替代源探测") / (
+        now.strftime("%H%M%S%f") + ("-指数" if args.index else "-ETF")
+    )
+    folder.mkdir(parents=True)
+    sources = ["sina", "qq"] + (["em"] if args.index else [])
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        jobs = [pool.submit(collect, s, items, args.index, args, folder) for s in sources]
+        if args.etfirst:
+            pool.submit(review, list(items)[: args.etfirst], folder)
+        rows = [r for job in jobs for r in job.result()]
+    report(items, args.index, sources, rows, args, folder)
 
 
 if __name__ == "__main__":
